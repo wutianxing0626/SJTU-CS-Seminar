@@ -1,6 +1,29 @@
-version: "3"
 services:
   seminar-notify:
     build: .
+    restart: unless-stopped
     ports:
-      - "8000:5000"
+      - "127.0.0.1:8000:8000"
+    environment:
+      TZ: Asia/Shanghai
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      FEISHU_WEBHOOK_URL: "${FEISHU_WEBHOOK_URL:-}"
+    volumes:
+      - ./data:/app/data
+      - ./config.json:/app/config.json:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

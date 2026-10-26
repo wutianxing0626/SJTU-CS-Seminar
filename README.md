@@ -1,137 +1,147 @@
-# 上海交通大学计算机系讲座通知
+# 上海交大讲座通知器
 
-本项目周期性从[上交计算机系官网](https://cs.sjtu.edu.cn/NewNotice.aspx)获取最新的讲座信息，并将它同步到Microsoft To-Do APP. 通过此项目，研究生同学能够便捷地发现新讲座，~~完成培养计划的任务~~
+定时抓取上海交通大学计算机学院和人工智能学院的学术活动，经跨来源去重后，通过飞书群机器人发送新增讲座摘要。通过此项目，研究生同学能够便捷地发现新讲座，~~完成培养计划的任务~~
 
-## 前置条件
+- 计算机学院：[学术活动](https://cs.sjtu.edu.cn/xshd.html)
+- 人工智能学院：[学术活动](https://soai.sjtu.edu.cn/cn/academic/xshd)
+- 默认每天上海时间 10:00、22:00 扫描
+- 首次运行只建立静默基线，不发送历史讲座
+- 新增讲座正常合并为一条飞书消息
+- 电院当前没有稳定的讲座列表入口，因此第一版暂不接入
 
-- docker
-- docker compose
-- 微软账号
+## 部署
 
-## 获取Microsoft refresh_token
-
-访问这个链接：
-
-https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize?client_id=94a2981b-fcac-4814-a1b0-039d043e70fd&response_type=code&redirect_uri=https%3A%2F%2Flogin.microsoftonline.com%2Fcommon%2Foauth2%2Fnativeclient&response_mode=query&scope=Tasks.ReadWrite%20User.Read%20offline_access&state=12345
-
-对本应用（seminar-notify）授权后，观察地址栏：
-![地址栏示例](docs/authorize_example.png)
-
-将code参数的值复制下来，然后执行以下命令：
+需要 Docker 和 Docker Compose v2。先准备配置文件和持久化目录：
 
 ```bash
-curl -d "client_id=94a2981b-fcac-4814-a1b0-039d043e70fd&scope=Tasks.ReadWrite%20User.Read%20offline_access&redirect_uri=https%3A%2F%2Flogin.microsoftonline.com%2Fcommon%2Foauth2%2Fnativeclient&grant_type=authorization_code&code=【上一步复制的code】" https://login.microsoftonline.com/consumers/oauth2/v2.0/token
+cp .env.example .env
+mkdir -p data
 ```
 
-你应该获得了一个json响应，将其中的`refresh_token`字段保存下来。
+在飞书群中添加“自定义机器人”，复制 Webhook 地址，然后编辑 `.env`：
 
-## 运行应用
+```dotenv
+FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/你的地址
+PUID=1000
+PGID=1000
+```
 
-克隆本项目，切换目录。
+`PUID` 和 `PGID` 用于让容器进程以宿主机用户身份写 `./data`。可以运行 `id -u` 和 `id -g` 查看当前用户的值。`.env` 已被 `.gitignore` 排除，不要提交 Webhook。
+
+启动服务：
 
 ```bash
-git clone https://github.com/xzcxzcyy/SJTU-CS-Seminar.git
-cd SJTU-CS-Seminar/
+docker compose up -d --build
+docker compose ps
+curl http://127.0.0.1:8000/healthz
 ```
 
-将上一步保存的refresh_token（注意不是最开始的code）填入config.json文件内。同时可以修改里面的各项设置，每项设置的意义如下：
+容器只把 Flask 管理接口绑定到宿主机 `127.0.0.1:8000`。容器启动后会在后台完成首次基线；不需要再调用旧版 `/start_timer`。基线完成后再重启，服务会立即补扫一次。
 
--  "refresh_token": 用于访问你的账户的授权，**将上一步的refresh_token填在这里**
--  "client_id": 本项目的id. 除非你希望去Azure注册一个自己的应用，否则不要修改
--  "list_name": 默认为"SJTU Seminars",是ToDo的列表标题，可以自定义
--  "update_period_min": 默认60，获取新讲座信息的周期。单位为分钟。
+## 验证飞书
 
-接下来，运行以下命令：
+发送一条测试消息：
 
 ```bash
-docker compose build
-docker compose up --detach
-
-# docker服务启动需要一定时间。尽量等待30秒左右再执行下一步
-
-curl -X POST 127.0.0.1:8000/start_timer #这一步用来启动定时器，周期性自动获取讲座
+curl -X POST http://127.0.0.1:8000/send-test
 ```
+
+手动扫描：
+
+```bash
+curl -X POST http://127.0.0.1:8000/run-once
+```
+
+第一次调用 `/run-once` 时若还没有基线，会静默建立基线；之后调用只发送尚未发送且未过期的新讲座。定时扫描、手动扫描和命令行扫描共用同一把锁，并发请求会返回 HTTP 409。
+
+查看日志：
+
+```bash
+docker compose logs -f --tail=100 seminar-notify
+```
+
+修改宿主机上的 `config.json` 后重启容器：
+
+```bash
+docker compose restart seminar-notify
+```
+
+修改 `.env` 后需要重建容器，因为环境变量在容器创建时注入；仅执行
+`restart` 不会读取新的 Webhook：
+
+```bash
+docker compose up -d --force-recreate
+```
+
+## 命令行
+
+以下命令都在容器内执行，并读取同一个 `/app/config.json` 和 `/app/data`：
+
+```bash
+# 只抓取和解析，不写数据库、不发送通知
+docker compose exec seminar-notify python -m seminar_notify dry-run
+
+# 扫描一次；首次自动建立静默基线
+docker compose exec seminar-notify python -m seminar_notify run-once
+
+# 发送飞书测试消息
+docker compose exec seminar-notify python -m seminar_notify test-webhook
+
+# 显式建立基线；已有基线时不会清空或重建
+docker compose exec seminar-notify python -m seminar_notify bootstrap
+```
+
+`dry-run` 的 JSON 输出包含每个信源的页数、抓取页数、解析条目数和错误，适合在网站改版后检查适配器。
 
 ## HTTP API
 
-在上一步中，我们使用curl向本机8000端口的/start_timer接口发送了POST请求。除此之外，程序还有若干接口。
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/healthz` | 检查数据库、基线和调度器状态，不返回配置密钥 |
+| POST | `/run-once` | 立即执行一次扫描 |
+| POST | `/send-test` | 向飞书发送测试消息 |
 
-### start_timer
+旧的 `/get_config`、`/set_config`、`/start_timer`、`/stop_timer` 和 `/update_seminars` 已移除。
 
-启动定时器，将周期性获取新的讲座信息。
+## 配置
 
-POST /start_timer
+`config.json` 以只读方式挂载到容器。主要字段如下：
 
-```bash
-curl -X POST http://127.0.0.1:8000/start_timer
-```
+- `timezone`：固定为 `Asia/Shanghai`
+- `schedule_times`：默认 `["10:00", "22:00"]`
+- `sources`：信源名称、列表 URL、适配器和单信源分页上限
+- `max_pages`：所有信源的全局安全分页上限
+- `exclude_keywords`：标题排除关键词，默认排除“全球午餐会”
+- `title_similarity_threshold`：跨来源标题相似度阈值，默认 `0.9`
+- `request`：超时、重试次数、分页请求间隔和 User-Agent
+- `max_message_chars`：飞书消息长度上限；只有超限时才明确分片
 
-### stop_timer
+抓取器从分页导航读取页数，不访问每条讲座的详情页。单个信源失败不会阻止其他信源更新；同一信源连续两轮失败或全部信源失败时会发送异常提醒，恢复后发送恢复提醒。
 
-停止已有的定时任务。
+## 数据与升级
 
-POST /stop_timer
-
-```bash
-curl -X POST http://127.0.0.1:8000/stop_timer
-```
-
-### update_seminars
-
-进行一次手动更新，并将结果推送到ToDo APP
-
-**当你需要验证程序是否正确执行时，可以调用这个接口进行一次手动更新**
-
-POST /update_seminars
+SQLite 数据库位于 `./data/seminars.db`，运行日志位于 `./data/seminar-notify.log`。重建镜像或删除容器不会删除这两个文件。升级时先备份 `data/`：
 
 ```bash
-curl -X POST http://127.0.0.1:8000/update_seminars
-```
-
-### get_config
-
-获取当前所有配置信息
-
-GET /get_config
-
-```bash
-curl -X GET http://127.0.0.1:8000/get_config
-```
-
-### set_config
-
-修改设置。请求体是json格式，可以在`config.json`的基础上修改，然后发送请求
-
-POST /set_config
-
-```bash
-curl -X POST -H "Content-Type: application/json" -d @config.json http://127.0.0.1:8000/set_config
-```
-
-## 问题排查
-
-查看运行日志：
-
-```bash
-docker compose logs seminar-notify
-```
-
-如果你怀疑是老版本导致的问题，一般情况下，可以拉取更新后重新制作镜像：
-
-```bash
-# 暂存你对配置的修改
-git add config.json
-git stash
-
-# 更新存储库
-git pull
-
-# 恢复你的config
-git stash apply
-git stash clear
-
-# 重新构建和运行容器
 docker compose down
-docker compose build
-docker compose up --detach
+cp -a data data.backup
+git pull
+docker compose up -d --build
 ```
+
+不要在服务正在运行时复制 WAL 模式数据库，否则可能拿到不一致的快照；应先 `docker compose stop`。
+
+## 开发与测试
+
+离线快照位于 `tests/fixtures`，覆盖计算机学院 4 页和人工智能学院 2 页。安装开发依赖后运行：
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+测试不需要访问真实网站或飞书。实施设计和本地交接资料保存在被 Git 忽略的 `local-notes/`，不会进入公开仓库。
+
+## 来源说明
+
+本项目源自 [xzcxzcyy/SJTU-CS-Seminar](https://github.com/xzcxzcyy/SJTU-CS-Seminar) 的上海交大讲座通知项目。上游仓库未声明额外许可证，本仓库保留其来源说明，不另行声明许可证。

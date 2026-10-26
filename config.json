@@ -1,6 +1,35 @@
 {
-  "refresh_token": "",
-  "client_id": "94a2981b-fcac-4814-a1b0-039d043e70fd",
-  "list_name": "SJTU Seminars",
-  "update_period_min": 60
+  "timezone": "Asia/Shanghai",
+  "schedule_times": [
+    "10:00",
+    "22:00"
+  ],
+  "sources": [
+    {
+      "id": "cs",
+      "name": "计算机学院",
+      "url": "https://cs.sjtu.edu.cn/xshd.html",
+      "adapter": "cs",
+      "page_limit": 10
+    },
+    {
+      "id": "soai",
+      "name": "人工智能学院",
+      "url": "https://soai.sjtu.edu.cn/cn/academic/xshd",
+      "adapter": "soai",
+      "page_limit": 10
+    }
+  ],
+  "max_pages": 10,
+  "exclude_keywords": [
+    "全球午餐会"
+  ],
+  "title_similarity_threshold": 0.9,
+  "max_message_chars": 12000,
+  "request": {
+    "timeout_seconds": 15,
+    "retries": 3,
+    "interval_seconds": 1.5,
+    "user_agent": "SJTU-CS-Seminar/2.0"
+  }
 }

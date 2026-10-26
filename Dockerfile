@@ -1,29 +1,24 @@
-# 使用官方Python 3.11.5映像作为基础映像
-FROM python:3.11.5-slim as base
+FROM python:3.11.11-slim-bookworm
 
-FROM base as builder
-
-COPY requirements.txt /requirements.txt
-RUN pip config set global.index-url https://mirrors.aliyun.com/pypi/simple 
-RUN pip config set install.trusted-host mirrors.aliyun.com
-RUN pip install --upgrade --no-cache-dir -r /requirements.txt
-RUN rm /requirements.txt
-
-# 设置工作目录
-WORKDIR /app
-
-# 复制文件到工作目录
-COPY *.py /app/
-COPY config.json /app/
-
-FROM builder
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    TZ=Asia/Shanghai
 
 WORKDIR /app
-ENV FLASK_APP=main.py
-ENV FLASK_RUN_HOST=0.0.0.0
 
-# 暴露Flask应用程序运行的端口（如果有需要，默认为5000）
-EXPOSE 5000
+COPY requirements.txt requirements.lock ./
+RUN pip install --no-cache-dir -r requirements.txt
 
-# 启动Flask应用程序（假设入口文件为main.py）
-CMD ["flask", "run"]
+COPY seminar_notify ./seminar_notify
+COPY main.py docker_entrypoint.py config.json ./
+
+RUN mkdir -p /app/data \
+    && chmod 755 /app/data
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"]
+
+ENTRYPOINT ["python", "docker_entrypoint.py"]
