@@ -337,6 +337,47 @@ class Storage:
             ).fetchall()
             return [_event_from_row(row) for row in rows]
 
+    def latest_events(self, limit: int) -> list[EventRecord]:
+        with self.connect() as db:
+            rows = db.execute(
+                """
+                SELECT id, title, normalized_title, event_date, start_time,
+                       end_date, end_time, display_time, location, speaker, host, status
+                FROM events
+                ORDER BY (event_date IS NULL), event_date DESC,
+                         (start_time IS NULL), start_time DESC, id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [self._event_with_sources(db, row) for row in rows]
+
+    def query_events(self) -> list[EventRecord]:
+        with self.connect() as db:
+            rows = db.execute(
+                """
+                SELECT id, title, normalized_title, event_date, start_time,
+                       end_date, end_time, display_time, location, speaker, host, status
+                FROM events
+                ORDER BY (event_date IS NULL), event_date, start_time, id
+                """
+            ).fetchall()
+            return [self._event_with_sources(db, row) for row in rows]
+
+    @staticmethod
+    def _event_with_sources(db: sqlite3.Connection, row: sqlite3.Row) -> EventRecord:
+        source_rows = db.execute(
+            """
+            SELECT source_id, source_name, url, title, display_time,
+                   event_date, start_time, speaker, host, location
+            FROM source_items WHERE event_id = ? ORDER BY source_id, id
+            """,
+            (row["id"],),
+        ).fetchall()
+        event = _event_from_row(row)
+        event.sources = [dict(source) for source in source_rows]
+        return event
+
     def mark_events_notified(self, event_ids: list[int]) -> None:
         if not event_ids:
             return

@@ -3,12 +3,12 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from typing import Callable, Protocol
 
 from .config import AppConfig, SourceConfig
 from .models import EventRecord, RunReport, SourceFetchResult
-from .notifier import FeishuNotifier
+from .notifier import FeishuNotifier, NotifierError, mention_all, mention_user
 from .runtime import RunLock
 from .sources import SourceFetcher
 from .storage import SourceState, Storage, utc_now
@@ -78,6 +78,104 @@ class SeminarService:
 
     def send_test(self) -> None:
         self.notifier.send_text("【上海交大讲座通知】飞书 Webhook 测试成功。")
+
+    def send_style_test(self, kind: str) -> None:
+        if kind == "summary":
+            text = (
+                mention_all()
+                + "\n【新增讲座摘要】测试消息\n本轮 1 场\n\n"
+                + "测试讲座标题\n时间：2026-11-01 14:00\n"
+                + "地点：测试地点\n详情：https://example.com/seminar"
+            )
+        elif kind == "alert":
+            if not self.config.alert_mention_open_id:
+                raise NotifierError("未配置 FEISHU_ALERT_MENTION_OPEN_ID")
+            text = (
+                mention_user(self.config.alert_mention_open_id)
+                + "\n【讲座通知异常】测试消息\n计算机学院：本轮抓取失败。"
+            )
+        elif kind == "query":
+            text = (
+                "【讲座查询】测试消息\n本轮 1 场\n\n"
+                "测试讲座标题\n时间：2026-11-01 14:00\n"
+                "地点：测试地点\n详情：https://example.com/seminar"
+            )
+        else:
+            raise ValueError(f"未知测试消息类型: {kind}")
+        self.notifier.send_text(text)
+
+    def latest_events(self, limit: int = 5) -> list[EventRecord]:
+        return self.storage.latest_events(limit)
+
+    def upcoming_events(self, days: int = 7) -> list[EventRecord]:
+        current = self.now()
+        window_end = current + timedelta(days=days)
+        events: list[EventRecord] = []
+        for event in self.storage.query_events():
+            starts_at = _event_starts_at(event, current.tzinfo)
+            if starts_at is None:
+                continue
+            if current <= starts_at <= window_end and not self._is_expired(
+                event, current
+            ):
+                events.append(event)
+        return events
+
+    def today_events(self) -> list[EventRecord]:
+        current = self.now()
+        today = current.date()
+        events: list[EventRecord] = []
+        for event in self.storage.query_events():
+            if event.event_date is None:
+                continue
+            end_date = event.end_date or event.event_date
+            if event.event_date <= today <= end_date and not self._is_expired(
+                event, current
+            ):
+                events.append(event)
+        return events
+
+    def latest_query_messages(self, limit: int = 5) -> list[MessageChunk]:
+        events = self.latest_events(limit)
+        return self._build_query_messages(f"最近 {limit} 条讲座", events)
+
+    def upcoming_query_messages(self, days: int = 7) -> list[MessageChunk]:
+        events = self.upcoming_events(days)
+        return self._build_query_messages(f"未来 {days} 天讲座", events)
+
+    def today_query_messages(self) -> list[MessageChunk]:
+        return self._build_query_messages("今日讲座", self.today_events())
+
+    def source_status_messages(self) -> list[MessageChunk]:
+        lines = ["【信源状态】"]
+        for source in self.config.sources:
+            state = self.storage.source_state(source.id)
+            if state.last_attempt_at is None:
+                status = "尚未检查"
+            elif state.consecutive_failures:
+                status = f"异常（连续失败 {state.consecutive_failures} 轮）"
+            else:
+                status = "正常"
+            lines.append(f"{source.name}：{status}")
+            if state.last_success_at:
+                lines.append(
+                    "最近成功："
+                    + _format_utc_time(state.last_success_at, self.now().tzinfo)
+                )
+            if state.last_error:
+                lines.append(f"最近错误：{state.last_error}")
+        return [MessageChunk("\n".join(lines), [])]
+
+    def send_query_messages(self, kind: str, chunks: list[MessageChunk]) -> None:
+        for chunk in chunks:
+            try:
+                self.notifier.send_text(chunk.text)
+            except Exception as exc:
+                self.storage.record_notification(
+                    kind, "failed", chunk.event_ids, chunk.text, str(exc)
+                )
+                raise NotifierError(f"查询结果发送失败: {exc}") from exc
+            self.storage.record_notification(kind, "sent", chunk.event_ids, chunk.text)
 
     def _dry_run_locked(self) -> RunReport:
         results = self._fetch_all()
@@ -203,6 +301,11 @@ class SeminarService:
         if deltas["errors"] and deltas["recoveries"]:
             heading = "【讲座通知状态变化】"
         text = heading + "\n" + "\n".join(deltas["errors"] + deltas["recoveries"])
+        if deltas["errors"]:
+            if not self.config.alert_mention_open_id:
+                report.errors.append("来源告警发送失败：未配置个人 open_id")
+                return False
+            text = mention_user(self.config.alert_mention_open_id) + "\n" + text
         if not self._send_and_record("health-alert", text, []):
             report.errors.append("来源异常或恢复提醒发送失败")
             return False
@@ -230,15 +333,12 @@ class SeminarService:
                 if state.alert_active:
                     recoveries.append(f"{result.source_name}：连接已恢复。")
                     recovery_source_ids.append(result.source_id)
-            elif state.consecutive_failures >= 2 and not state.alert_active:
-                errors.append(
-                    f"{result.source_name}：已连续 {state.consecutive_failures} 轮抓取失败。{result.error}"
-                )
+            elif state.consecutive_failures >= 1 and not state.alert_active:
+                errors.append(f"{result.source_name}：本轮抓取失败。{result.error}")
                 error_source_ids.append(result.source_id)
         if all_failed and not global_alert:
-            if not errors:
-                names = "、".join(result.source_name for result in results)
-                errors.append(f"本轮全部信源失败：{names}。")
+            names = "、".join(result.source_name for result in results)
+            errors.append(f"本轮全部信源失败：{names}。")
             error_source_ids.extend(
                 result.source_id
                 for result in results
@@ -270,17 +370,50 @@ class SeminarService:
         if not events:
             return []
         blocks = [self._format_event(event) for event in events]
+        return self._build_messages(
+            "新增讲座摘要",
+            blocks,
+            [event.id for event in events],
+            lead=mention_all(),
+        )
+
+    def _build_query_messages(
+        self, label: str, events: list[EventRecord]
+    ) -> list[MessageChunk]:
+        if not events:
+            return [MessageChunk(f"【{label}】\n暂无符合条件的讲座。", [])]
+        blocks = [self._format_query_event(event) for event in events]
+        return self._build_messages(
+            label,
+            blocks,
+            [event.id for event in events],
+        )
+
+    def _build_messages(
+        self,
+        label: str,
+        blocks: list[str],
+        event_ids: list[int],
+        include_count: bool = True,
+        lead: str = "",
+    ) -> list[MessageChunk]:
         max_chars = self.config.max_message_chars
-        single = self._compose_event_message(blocks, len(events))
+        single = self._compose_message(
+            label, blocks, len(blocks), include_count=include_count, lead=lead
+        )
         if len(single) <= max_chars:
-            return [MessageChunk(single, [event.id for event in events])]
+            return [MessageChunk(single, event_ids)]
 
         raw_chunks: list[MessageChunk] = []
         current_blocks: list[str] = []
         current_ids: list[int] = []
-        for event, block in zip(events, blocks):
-            candidate = self._compose_event_message(
-                current_blocks + [block], len(current_blocks) + 1
+        for event_id, block in zip(event_ids, blocks):
+            candidate = self._compose_message(
+                label,
+                current_blocks + [block],
+                len(current_blocks) + 1,
+                include_count=include_count,
+                lead=lead,
             )
             if current_blocks and len(candidate) > max_chars:
                 raw_chunks.append(
@@ -292,25 +425,26 @@ class SeminarService:
                 current_blocks = []
                 current_ids = []
             current_blocks.append(block)
-            current_ids.append(event.id)
+            current_ids.append(event_id)
         if current_blocks:
             raw_chunks.append(MessageChunk("\n\n".join(current_blocks), current_ids))
 
         chunks: list[MessageChunk] = []
         if all(
-            len(f"【新增讲座摘要 {index}/{len(raw_chunks)}】\n" + chunk.text)
+            len(self._chunk_prefix(label, index, len(raw_chunks), lead) + chunk.text)
             <= max_chars
             for index, chunk in enumerate(raw_chunks, start=1)
         ):
             for index, chunk in enumerate(raw_chunks, start=1):
-                prefix = f"【新增讲座摘要 {index}/{len(raw_chunks)}】\n"
+                prefix = self._chunk_prefix(label, index, len(raw_chunks), lead)
                 chunks.append(MessageChunk(prefix + chunk.text, chunk.event_ids))
             return chunks
 
         split_bodies: list[MessageChunk] = []
         for chunk in raw_chunks:
-            logger.warning("讲座摘要超过飞书长度限制，将明确分片发送")
-            available = max(1, max_chars - 40)
+            logger.warning("消息超过飞书长度限制，将明确分片发送")
+            reserved = len(self._chunk_prefix(label, 999, 999, lead))
+            available = max(1, max_chars - reserved)
             for position in range(0, len(chunk.text), available):
                 split_bodies.append(
                     MessageChunk(
@@ -318,17 +452,29 @@ class SeminarService:
                     )
                 )
         for index, chunk in enumerate(split_bodies, start=1):
-            prefix = f"【新增讲座摘要 {index}/{len(split_bodies)}】\n"
+            prefix = self._chunk_prefix(label, index, len(split_bodies), lead)
             chunks.append(MessageChunk(prefix + chunk.text, chunk.event_ids))
         return chunks
 
     @staticmethod
-    def _compose_event_message(
+    def _compose_message(
+        label: str,
         blocks: list[str],
         count: int,
+        include_count: bool = True,
+        lead: str = "",
     ) -> str:
-        title = "【新增讲座摘要】"
-        return f"{title}\n本轮 {count} 场\n\n" + "\n\n".join(blocks)
+        lines = [f"【{label}】"]
+        if lead:
+            lines.insert(0, lead)
+        if include_count:
+            lines.append(f"本轮 {count} 场")
+        return "\n".join(lines) + "\n\n" + "\n\n".join(blocks)
+
+    @staticmethod
+    def _chunk_prefix(label: str, index: int, total: int, lead: str = "") -> str:
+        prefix = f"【{label} {index}/{total}】\n"
+        return f"{lead}\n{prefix}" if lead else prefix
 
     @staticmethod
     def _format_event(event: EventRecord) -> str:
@@ -354,6 +500,22 @@ class SeminarService:
             lines.append(f"主讲人：{speaker}")
         if host:
             lines.append(f"主持人：{host}")
+        lines.extend(f"详情：{link}" for link in links)
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_query_event(event: EventRecord) -> str:
+        display_time = event.display_time
+        location = event.location
+        if event.sources:
+            display_time = display_time or _source_display_time(event.sources[0])
+            location = location or str(event.sources[0].get("location") or "")
+        links = list(dict.fromkeys(source["url"] for source in event.sources))
+        lines = [event.title]
+        if display_time:
+            lines.append(f"时间：{display_time}")
+        if location:
+            lines.append(f"地点：{location}")
         lines.extend(f"详情：{link}" for link in links)
         return "\n".join(lines)
 
@@ -392,3 +554,20 @@ def _source_display_time(source: dict[str, object]) -> str:
     if not event_date:
         return ""
     return " ".join(str(value) for value in (event_date, start_time) if value)
+
+
+def _event_starts_at(event: EventRecord, timezone_info) -> datetime | None:
+    if event.event_date is None:
+        return None
+    hour, minute = _clock(event.start_time) if event.start_time else (0, 0)
+    return datetime.combine(event.event_date, time(hour, minute), tzinfo=timezone_info)
+
+
+def _format_utc_time(value: str, timezone_info) -> str:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return value
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone_info)
+    return parsed.astimezone(timezone_info).strftime("%Y-%m-%d %H:%M:%S")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from html import escape
 import time
 from typing import Callable
 
@@ -8,6 +9,14 @@ import requests
 
 class NotifierError(RuntimeError):
     pass
+
+
+def mention_all() -> str:
+    return '<at user_id="all">所有人</at>'
+
+
+def mention_user(open_id: str, name: str = "管理员") -> str:
+    return f'<at user_id="{escape(open_id, quote=True)}">{escape(name)}</at>'
 
 
 class FeishuNotifier:

@@ -80,6 +80,7 @@ def app_config(tmp_path):
         database_path=tmp_path / "seminars.db",
         log_path=tmp_path / "seminar-notify.log",
         webhook_url="https://example.invalid/hook",
+        alert_mention_open_id="ou_test_user",
     )
 
 

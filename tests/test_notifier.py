@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from seminar_notify.notifier import FeishuNotifier, NotifierError
+from seminar_notify.notifier import (
+    FeishuNotifier,
+    NotifierError,
+    mention_all,
+    mention_user,
+)
 
 
 class Response:
@@ -66,3 +71,8 @@ def test_success_status_code_variant():
 def test_missing_webhook_is_rejected():
     with pytest.raises(NotifierError, match="FEISHU_WEBHOOK_URL"):
         FeishuNotifier(None).send_text("hello")
+
+
+def test_mention_markup_is_explicit():
+    assert mention_all() == '<at user_id="all">所有人</at>'
+    assert mention_user("ou_test", "测试用户") == '<at user_id="ou_test">测试用户</at>'

@@ -9,6 +9,7 @@ services:
       PUID: "${PUID:-1000}"
       PGID: "${PGID:-1000}"
       FEISHU_WEBHOOK_URL: "${FEISHU_WEBHOOK_URL:-}"
+      FEISHU_ALERT_MENTION_OPEN_ID: "${FEISHU_ALERT_MENTION_OPEN_ID:-}"
     volumes:
       - ./data:/app/data
       - ./config.json:/app/config.json:ro

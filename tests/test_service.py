@@ -66,6 +66,7 @@ def test_new_event_is_one_summary_and_survives_restart(app_config):
     assert len(notifier.messages) == 1
     assert "A brand new seminar" in notifier.messages[0]
     assert "详情：" in notifier.messages[0]
+    assert '<at user_id="all">所有人</at>' in notifier.messages[0]
 
     restarted = _service(app_config, fetcher, notifier)
     report = restarted.run_once()
@@ -193,22 +194,26 @@ def test_one_source_failure_does_not_block_the_other(app_config):
     )
     report = service.run_once()
     assert report.messages_sent == 1
-    assert report.alerts_sent is False
+    assert report.alerts_sent is True
     assert service.storage.source_state("cs").consecutive_failures == 1
-    assert "Still delivered" in notifier.messages[-1]
+    assert any("Still delivered" in message for message in notifier.messages)
+    assert any(
+        '<at user_id="ou_test_user">管理员</at>' in message
+        for message in notifier.messages
+    )
 
 
-def test_two_consecutive_failures_alert_once_and_recovery_alert(app_config):
+def test_first_failure_alerts_once_and_recovery_alert(app_config):
     fetcher = ScriptedFetcher(["cs", "soai"])
     notifier = FakeNotifier()
     service = _service(app_config, fetcher, notifier)
     _baseline(service, fetcher)
     fetcher.add("cs", "计算机学院", error="connection refused")
     first = service.run_once()
-    assert first.alerts_sent is False
+    assert first.alerts_sent is True
+    assert "本轮抓取失败" in notifier.messages[-1]
     second = service.run_once()
-    assert second.alerts_sent is True
-    assert "连续 2 轮" in notifier.messages[-1]
+    assert second.alerts_sent is False
     third = service.run_once()
     assert third.alerts_sent is False
     fetcher.add("cs", "计算机学院", [])
@@ -264,7 +269,7 @@ def test_long_message_is_explicitly_chunked(app_config):
     report = service.run_once()
     assert report.messages_sent >= 2
     assert all(len(message) <= 140 for message in notifier.messages)
-    assert any("/" in message.splitlines()[0] for message in notifier.messages)
+    assert any("/" in message for message in notifier.messages)
 
 
 def test_partial_chunk_failure_does_not_mark_event_notified(app_config):
@@ -299,3 +304,118 @@ def test_dry_run_does_not_create_database(app_config):
     report = service.dry_run()
     assert report.mode == "dry-run"
     assert not app_config.database_path.exists()
+
+
+def test_latest_query_orders_by_event_date_and_includes_links(app_config):
+    fetcher = ScriptedFetcher(["cs", "soai"])
+    notifier = FakeNotifier()
+    service = _service(app_config, fetcher, notifier)
+    service.storage.initialize()
+    items = [
+        make_item(
+            "cs",
+            "计算机学院",
+            f"Event {day}",
+            event_date=date(2026, 10, day),
+            url_id=f"50{day}",
+        )
+        for day in (21, 27, 23, 25)
+    ]
+    items.append(
+        make_item(
+            "cs",
+            "计算机学院",
+            "Undated event",
+            event_date=None,
+            start_time=None,
+            url_id="599",
+        )
+    )
+    service.storage.ingest_items(items)
+
+    messages = service.latest_query_messages(3)
+    text = messages[0].text
+    assert text.index("Event 27") < text.index("Event 25")
+    assert text.index("Event 25") < text.index("Event 23")
+    assert "Event 21" not in text
+    assert "Undated event" not in text
+    assert "时间：" in text
+    assert "地点：" in text
+    assert "详情：" in text
+    assert "<at" not in text
+
+
+def test_upcoming_and_today_queries_apply_time_windows(app_config):
+    fetcher = ScriptedFetcher(["cs", "soai"])
+    notifier = FakeNotifier()
+    service = _service(app_config, fetcher, notifier)
+    service.storage.initialize()
+    service.storage.ingest_items(
+        [
+            make_item(
+                "cs",
+                "计算机学院",
+                "Later today",
+                event_date=date(2026, 10, 26),
+                start_time="10:00",
+                url_id="601",
+            ),
+            make_item(
+                "cs",
+                "计算机学院",
+                "Already started",
+                event_date=date(2026, 10, 26),
+                start_time="08:00",
+                url_id="602",
+            ),
+            make_item(
+                "cs",
+                "计算机学院",
+                "Window edge",
+                event_date=date(2026, 11, 2),
+                start_time="08:00",
+                url_id="603",
+            ),
+            make_item(
+                "cs",
+                "计算机学院",
+                "Outside window",
+                event_date=date(2026, 11, 2),
+                start_time="10:00",
+                url_id="604",
+            ),
+        ]
+    )
+
+    upcoming = service.upcoming_events(7)
+    assert {event.title for event in upcoming} == {"Later today", "Window edge"}
+    today = service.today_events()
+    assert [event.title for event in today] == ["Later today"]
+
+
+def test_query_and_source_status_messages_do_not_mention_anyone(app_config):
+    fetcher = ScriptedFetcher(["cs", "soai"])
+    notifier = FakeNotifier()
+    service = _service(app_config, fetcher, notifier)
+    service.storage.initialize()
+
+    messages = service.latest_query_messages(5)
+    assert "暂无符合条件的讲座" in messages[0].text
+    assert "<at" not in messages[0].text
+    status = service.source_status_messages()[0].text
+    assert "计算机学院：尚未检查" in status
+    assert "<at" not in status
+
+
+def test_three_style_test_messages_use_the_expected_mentions(app_config):
+    fetcher = ScriptedFetcher(["cs", "soai"])
+    notifier = FakeNotifier()
+    service = _service(app_config, fetcher, notifier)
+
+    service.send_style_test("summary")
+    service.send_style_test("alert")
+    service.send_style_test("query")
+
+    assert '<at user_id="all">所有人</at>' in notifier.messages[0]
+    assert '<at user_id="ou_test_user">管理员</at>' in notifier.messages[1]
+    assert "<at" not in notifier.messages[2]

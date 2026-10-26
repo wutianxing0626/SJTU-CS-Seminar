@@ -45,6 +45,7 @@ class AppConfig:
     database_path: Path
     log_path: Path
     webhook_url: str | None
+    alert_mention_open_id: str | None
 
     @property
     def timezone_info(self) -> ZoneInfo:
@@ -133,6 +134,14 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     database_path = Path(os.getenv("DATABASE_PATH", data_dir / "seminars.db"))
     log_path = Path(os.getenv("LOG_PATH", data_dir / "seminar-notify.log"))
     webhook_url = os.getenv("FEISHU_WEBHOOK_URL", "").strip() or None
+    alert_mention_open_id = (
+        os.getenv("FEISHU_ALERT_MENTION_OPEN_ID", "").strip() or None
+    )
+    if webhook_url and alert_mention_open_id is None:
+        raise ConfigError(
+            "已配置 FEISHU_WEBHOOK_URL 时必须配置 "
+            "FEISHU_ALERT_MENTION_OPEN_ID，用于个人告警"
+        )
 
     return AppConfig(
         timezone=timezone,
@@ -146,4 +155,5 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         database_path=database_path,
         log_path=log_path,
         webhook_url=webhook_url,
+        alert_mention_open_id=alert_mention_open_id,
     )

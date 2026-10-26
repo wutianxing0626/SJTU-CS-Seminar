@@ -6,7 +6,9 @@
 - 人工智能学院：[学术活动](https://soai.sjtu.edu.cn/cn/academic/xshd)
 - 默认每天上海时间 10:00、22:00 扫描
 - 首次运行只建立静默基线，不发送历史讲座
-- 新增讲座正常合并为一条飞书消息
+- 新增讲座正常合并为一条飞书消息，并 @所有人；没有新增时不发送
+- 信源首次完整抓取失败时立即发送个人告警，恢复后发送一次恢复提醒
+- 支持在服务器上按需查询最近讲座、未来日程、今日讲座和信源状态
 - 电院当前没有稳定的讲座列表入口，因此第一版暂不接入
 
 ## 部署
@@ -22,11 +24,16 @@ mkdir -p data
 
 ```dotenv
 FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/你的地址
+FEISHU_ALERT_MENTION_OPEN_ID=ou_你的-open-id
 PUID=1000
 PGID=1000
 ```
 
 `PUID` 和 `PGID` 用于让容器进程以宿主机用户身份写 `./data`。可以运行 `id -u` 和 `id -g` 查看当前用户的值。`.env` 已被 `.gitignore` 排除，不要提交 Webhook。
+
+`FEISHU_ALERT_MENTION_OPEN_ID` 用于在抓取失败告警中 @ 指定个人。配置了
+`FEISHU_WEBHOOK_URL` 时该项为必填。不要把 open_id 或 Webhook 写入 README、日志
+或 Git。
 
 启动服务：
 
@@ -45,6 +52,19 @@ curl http://127.0.0.1:8000/healthz
 ```bash
 curl -X POST http://127.0.0.1:8000/send-test
 ```
+
+分类测试新增摘要、个人告警和普通查询三类消息的格式与 @ 行为：
+
+```bash
+docker compose exec seminar-notify \
+  python -m seminar_notify test-message --kind summary
+docker compose exec seminar-notify \
+  python -m seminar_notify test-message --kind alert
+docker compose exec seminar-notify \
+  python -m seminar_notify test-message --kind query
+```
+
+`summary` 会 @所有人，`alert` 会 @配置的个人，`query` 不 @ 任何人。
 
 手动扫描：
 
@@ -77,6 +97,36 @@ docker compose up -d --force-recreate
 
 以下命令都在容器内执行，并读取同一个 `/app/config.json` 和 `/app/data`：
 
+### 指令速查
+
+| 用途 | 指令 |
+| --- | --- |
+| 检查容器状态 | `docker compose ps` |
+| 查看实时日志 | `docker compose logs -f --tail=100 seminar-notify` |
+| 只抓取并检查解析，不写库、不发送 | `docker compose exec seminar-notify python -m seminar_notify dry-run` |
+| 立即扫描并通知新增讲座 | `docker compose exec seminar-notify python -m seminar_notify run-once` |
+| 最近 5 场，按讲座日期倒序 | `docker compose exec seminar-notify python -m seminar_notify latest` |
+| 最近 N 场 | `docker compose exec seminar-notify python -m seminar_notify latest --limit N` |
+| 未来 7 天内开始的讲座 | `docker compose exec seminar-notify python -m seminar_notify upcoming` |
+| 未来 N 天内开始的讲座 | `docker compose exec seminar-notify python -m seminar_notify upcoming --days N` |
+| 今天尚未结束的讲座 | `docker compose exec seminar-notify python -m seminar_notify today` |
+| 查看信源健康状态 | `docker compose exec seminar-notify python -m seminar_notify sources-status` |
+| 只预览查询，不发送飞书 | `docker compose exec seminar-notify python -m seminar_notify latest --preview` |
+| 通用 Webhook 测试 | `docker compose exec seminar-notify python -m seminar_notify test-webhook` |
+| 新增摘要测试，@所有人 | `docker compose exec seminar-notify python -m seminar_notify test-message --kind summary` |
+| 个人告警测试，@配置的个人 | `docker compose exec seminar-notify python -m seminar_notify test-message --kind alert` |
+| 查询消息测试，不 @ 任何人 | `docker compose exec seminar-notify python -m seminar_notify test-message --kind query` |
+| 显式建立静默基线 | `docker compose exec seminar-notify python -m seminar_notify bootstrap` |
+
+如果当前 shell 没有加载 `docker` 组，需要在项目目录中使用 `sg docker -c` 包裹
+命令。例如：
+
+```zsh
+sg docker -c 'cd /home/wutianxing/SJTU-CS-Seminar && docker compose exec seminar-notify python -m seminar_notify latest'
+```
+
+完整命令示例：
+
 ```bash
 # 只抓取和解析，不写数据库、不发送通知
 docker compose exec seminar-notify python -m seminar_notify dry-run
@@ -87,11 +137,40 @@ docker compose exec seminar-notify python -m seminar_notify run-once
 # 发送飞书测试消息
 docker compose exec seminar-notify python -m seminar_notify test-webhook
 
+# 分别测试摘要、个人告警和查询消息
+docker compose exec seminar-notify python -m seminar_notify test-message --kind summary
+docker compose exec seminar-notify python -m seminar_notify test-message --kind alert
+docker compose exec seminar-notify python -m seminar_notify test-message --kind query
+
 # 显式建立基线；已有基线时不会清空或重建
 docker compose exec seminar-notify python -m seminar_notify bootstrap
+
+# 最新 5 条，按讲座日期倒序；日期缺失的排在最后
+docker compose exec seminar-notify python -m seminar_notify latest
+docker compose exec seminar-notify python -m seminar_notify latest --limit 10
+
+# 从当前时刻起 7 天内开始的讲座
+docker compose exec seminar-notify python -m seminar_notify upcoming
+docker compose exec seminar-notify python -m seminar_notify upcoming --days 14
+
+# 今天尚未结束的讲座，包含跨天活动
+docker compose exec seminar-notify python -m seminar_notify today
+
+# 各信源最近一次成功时间、连续失败次数和最近错误
+docker compose exec seminar-notify python -m seminar_notify sources-status
 ```
 
 `dry-run` 的 JSON 输出包含每个信源的页数、抓取页数、解析条目数和错误，适合在网站改版后检查适配器。
+
+四个查询命令默认把结果发送到飞书并在终端打印同一内容。加 `--preview` 可只检查
+输出而不发送，例如：
+
+```bash
+docker compose exec seminar-notify python -m seminar_notify latest --preview
+```
+
+查询结果每条包含标题、活动日期时间、地点和详情链接。查询消息不 @ 任何人，也不
+会改变讲座的通知状态。“最新”按活动日期而不是官网发布日期或首次发现时间排序。
 
 ## HTTP API
 
@@ -116,7 +195,9 @@ docker compose exec seminar-notify python -m seminar_notify bootstrap
 - `request`：超时、重试次数、分页请求间隔和 User-Agent
 - `max_message_chars`：飞书消息长度上限；只有超限时才明确分片
 
-抓取器从分页导航读取页数，不访问每条讲座的详情页。单个信源失败不会阻止其他信源更新；同一信源连续两轮失败或全部信源失败时会发送异常提醒，恢复后发送恢复提醒。
+抓取器从分页导航读取页数，不访问每条讲座的详情页。单个信源首次完整抓取失败时
+会发送个人异常提醒，全部信源失败时同样告警；同一故障期间不重复告警，恢复后发送
+一次恢复提醒。
 
 ## 数据与升级
 
@@ -130,6 +211,23 @@ docker compose up -d --build
 ```
 
 不要在服务正在运行时复制 WAL 模式数据库，否则可能拿到不一致的快照；应先 `docker compose stop`。
+
+## TODO：扩展信源
+
+微信公众号没有可供普通服务器直接列取任意公众号历史文章的公开接口。自动发现
+公众号内容需要第三方聚合服务、经授权的内容 API，或人工提供文章链接；这些方案
+还需要分别确认稳定性、费用、限流、账号覆盖和使用条款。因此当前版本不自动抓取
+公众号，也不尝试绕过微信的访问限制。
+
+后续按以下方向调研，确认公开且稳定的列表入口后再增加适配器：
+
+- 计算机学院、人工智能学院现有官网之外的讲座栏目
+- 电子信息与电气工程学院官网
+- 人工智能研究院、John 中心等计算机学院下属机构官网
+- 各学院和机构公众号是否有 RSS、公开 API、授权接口或适合人工转发的固定栏目
+
+每个候选信源应记录入口 URL、更新频率、发布时间和活动字段是否完整、是否需要
+登录或验证码、使用条款以及至少一页离线快照。只有入口稳定且可以合法获取时才接入。
 
 ## 开发与测试
 
