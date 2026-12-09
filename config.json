@@ -18,6 +18,13 @@
       "url": "https://soai.sjtu.edu.cn/cn/academic/xshd",
       "adapter": "soai",
       "page_limit": 10
+    },
+    {
+      "id": "jhc",
+      "name": "John 中心",
+      "url": "https://jhc.sjtu.edu.cn/seminar/",
+      "adapter": "jhc",
+      "page_limit": 2
     }
   ],
   "max_pages": 10,

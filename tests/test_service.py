@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date
 
+from seminar_notify.config import load_config
 from seminar_notify.service import SeminarService
 from seminar_notify.storage import Storage
 
@@ -43,7 +44,9 @@ def test_first_run_is_silent_and_duplicate_scan_sends_nothing(app_config):
 
     report = service.run_once()
     assert report.new_events == 0
-    assert notifier.messages == []
+    assert len(notifier.messages) == 1
+    assert "没有需要通知的新讲座" in notifier.messages[0]
+    assert "<at" not in notifier.messages[0]
 
 
 def test_new_event_is_one_summary_and_survives_restart(app_config):
@@ -57,6 +60,7 @@ def test_new_event_is_one_summary_and_survives_restart(app_config):
         "计算机学院",
         "A brand new seminar",
         event_date=date(2026, 11, 20),
+        abstract="This should not be included in the notification.",
         url_id="101",
     )
     fetcher.add("cs", "计算机学院", [new_item])
@@ -66,12 +70,14 @@ def test_new_event_is_one_summary_and_survives_restart(app_config):
     assert len(notifier.messages) == 1
     assert "A brand new seminar" in notifier.messages[0]
     assert "详情：" in notifier.messages[0]
+    assert "摘要：" not in notifier.messages[0]
     assert '<at user_id="all">所有人</at>' in notifier.messages[0]
 
     restarted = _service(app_config, fetcher, notifier)
     report = restarted.run_once()
     assert report.new_events == 0
-    assert len(notifier.messages) == 1
+    assert len(notifier.messages) == 2
+    assert "没有需要通知的新讲座" in notifier.messages[-1]
 
 
 def test_startup_immediately_scans_when_baseline_exists(app_config):
@@ -90,6 +96,36 @@ def test_startup_immediately_scans_when_baseline_exists(app_config):
     assert report.mode == "startup"
     assert report.messages_sent == 1
     assert "Restart supplement" in notifier.messages[-1]
+
+
+def test_startup_without_new_events_stays_silent(app_config):
+    fetcher = ScriptedFetcher(["cs", "soai"])
+    notifier = FakeNotifier()
+    service = _service(app_config, fetcher, notifier)
+    _baseline(service, fetcher)
+    for source in service.config.sources:
+        fetcher.add(source.id, source.name, [])
+
+    report = service.startup()
+
+    assert report.mode == "startup"
+    assert report.messages_sent == 0
+    assert notifier.messages == []
+
+
+def test_partial_source_failure_does_not_send_no_new_notice(app_config):
+    fetcher = ScriptedFetcher(["cs", "soai"])
+    notifier = FakeNotifier()
+    service = _service(app_config, fetcher, notifier)
+    _baseline(service, fetcher)
+    fetcher.add("cs", "计算机学院", error="timeout")
+    fetcher.add("soai", "人工智能学院", [])
+
+    report = service.run_once()
+
+    assert report.messages_sent == 0
+    assert all("没有需要通知的新讲座" not in message for message in notifier.messages)
+    assert any("本轮抓取失败" in message for message in notifier.messages)
 
 
 def test_expired_event_is_suppressed_but_nonexpired_missing_date_is_sent(app_config):
@@ -317,6 +353,7 @@ def test_latest_query_orders_by_event_date_and_includes_links(app_config):
             "计算机学院",
             f"Event {day}",
             event_date=date(2026, 10, day),
+            abstract=f"Abstract for event {day}",
             url_id=f"50{day}",
         )
         for day in (21, 27, 23, 25)
@@ -342,6 +379,7 @@ def test_latest_query_orders_by_event_date_and_includes_links(app_config):
     assert "时间：" in text
     assert "地点：" in text
     assert "详情：" in text
+    assert "摘要：" not in text
     assert "<at" not in text
 
 
@@ -419,3 +457,124 @@ def test_three_style_test_messages_use_the_expected_mentions(app_config):
     assert '<at user_id="all">所有人</at>' in notifier.messages[0]
     assert '<at user_id="ou_test_user">管理员</at>' in notifier.messages[1]
     assert "<at" not in notifier.messages[2]
+
+
+def test_existing_source_item_change_sends_update_summary(app_config):
+    fetcher = ScriptedFetcher(["cs", "soai"])
+    notifier = FakeNotifier()
+    service = _service(app_config, fetcher, notifier)
+    original = make_item(
+        "cs",
+        "计算机学院",
+        "Updated lecture",
+        location="Old room",
+        speaker="Speaker A",
+        abstract="Original abstract",
+        url_id="700",
+    )
+    fetcher.add("cs", "计算机学院", [original])
+    fetcher.add("soai", "人工智能学院", [])
+    service.run_once()
+
+    changed = make_item(
+        "cs",
+        "计算机学院",
+        "Updated lecture",
+        start_time="16:00",
+        location="New room",
+        speaker="Speaker B",
+        abstract="Updated abstract",
+        url_id="700",
+    )
+    fetcher.add("cs", "计算机学院", [changed])
+    fetcher.add("soai", "人工智能学院", [])
+    report = service.run_once()
+
+    assert report.new_events == 0
+    assert report.updated_events == 1
+    assert len(notifier.messages) == 1
+    message = notifier.messages[0]
+    assert "【讲座更新】" in message
+    assert "变更：时间、地点、主讲人" in message
+    assert "New room" in message
+    assert "Speaker B" in message
+    assert "摘要：" not in message
+    assert '<at user_id="all">所有人</at>' in message
+
+
+def test_new_source_is_silent_when_global_baseline_already_exists(app_config):
+    base_fetcher = ScriptedFetcher(["cs", "soai"])
+    notifier = FakeNotifier()
+    base_service = _service(app_config, base_fetcher, notifier)
+    _baseline(base_service, base_fetcher)
+
+    jhc_source = next(
+        source
+        for source in load_config("config.json").sources
+        if source.id == "jhc"
+    )
+    config_with_jhc = replace(
+        app_config, sources=(*app_config.sources, jhc_source)
+    )
+    fetcher = ScriptedFetcher(["cs", "soai", "jhc"])
+    service = SeminarService(
+        config_with_jhc,
+        storage=Storage(
+            config_with_jhc.database_path,
+            config_with_jhc.title_similarity_threshold,
+        ),
+        fetcher=fetcher,
+        notifier=notifier,
+        now=FixedClock(),
+    )
+    for source in config_with_jhc.sources:
+        if source.id != "jhc":
+            fetcher.add(source.id, source.name, [])
+    fetcher.add(
+        "jhc",
+        "John 中心",
+        [
+            make_item(
+                "jhc",
+                "John 中心",
+                "Existing JHC seminar",
+                url_id="2026/0910/276.html",
+            )
+        ],
+    )
+
+    report = service.startup()
+
+    assert report.baseline_created is False
+    assert report.messages_sent == 0
+    assert notifier.messages == []
+    assert service.storage.has_source_baseline("jhc")
+    assert service.storage.all_events()[0].status == "baseline"
+
+
+def test_upgrade_does_not_suppress_new_items_from_existing_sources(app_config):
+    fetcher = ScriptedFetcher(["cs", "soai"])
+    notifier = FakeNotifier()
+    service = _service(app_config, fetcher, notifier)
+    _baseline(service, fetcher)
+    service.storage.set_meta("source_baseline:cs", None)
+
+    fetcher.add(
+        "cs",
+        "计算机学院",
+        [
+            make_item(
+                "cs",
+                "计算机学院",
+                "Published during upgrade",
+                event_date=date(2026, 10, 27),
+                url_id="701",
+            )
+        ],
+    )
+    fetcher.add("soai", "人工智能学院", [])
+    report = service.run_once()
+
+    assert report.new_events == 1
+    assert "Published during upgrade" in notifier.messages[0]
+    assert service.storage.has_source_baseline("cs")

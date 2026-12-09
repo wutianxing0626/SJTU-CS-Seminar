@@ -193,6 +193,47 @@ def _parse_soai(
     return items
 
 
+def _parse_jhc(
+    soup: BeautifulSoup,
+    source: SourceConfig,
+    excluded: tuple[str, ...],
+) -> list[SourceItem]:
+    items: list[SourceItem] = []
+    for card in soup.select("article.post-news"):
+        link = card.select_one("h4 a[href]")
+        if not isinstance(link, Tag):
+            continue
+        title = _text(link)
+        if not title or any(keyword.lower() in title.lower() for keyword in excluded):
+            continue
+        meta = list(card.select(".post-news-meta li"))
+        date_value = ""
+        location = ""
+        for item in meta:
+            value = _text(item)
+            if re.search(r"\d{4}-\d{1,2}-\d{1,2}", value):
+                date_value = value
+            elif value:
+                location = value
+        speaker_node = card.select_one(".post-news-body > div > p")
+        speaker = _text(speaker_node)
+        timing = parse_time_text(date_value)
+        items.append(
+            SourceItem(
+                source_id=source.id,
+                source_name=source.name,
+                url=urljoin(source.url, str(link.get("href"))),
+                title=title,
+                event_date=timing.get("event_date"),  # type: ignore[arg-type]
+                start_time=timing.get("start_time"),  # type: ignore[arg-type]
+                display_time=str(timing["display_time"]),
+                location=location,
+                speaker=speaker,
+            )
+        )
+    return items
+
+
 def _cs_page_links(soup: BeautifulSoup, base_url: str) -> tuple[dict[int, str], int]:
     links: dict[int, str] = {}
     for link in soup.select(".fy1 a[href]"):
@@ -216,6 +257,81 @@ def _soai_page_links(soup: BeautifulSoup, base_url: str) -> tuple[dict[int, str]
     return links, max(page_count, 1)
 
 
+def _jhc_page_links(soup: BeautifulSoup, base_url: str) -> tuple[dict[int, str], int]:
+    links: dict[int, str] = {}
+    for link in soup.select(".page-list a[href]"):
+        number = _text(link)
+        if number.isdigit():
+            links[int(number)] = urljoin(base_url, str(link.get("href")))
+    return links, max(links, default=1)
+
+
+def parse_jhc_detail(
+    html: str, source: SourceConfig, fallback: SourceItem
+) -> SourceItem:
+    soup = BeautifulSoup(html, "html.parser")
+    main = soup.select_one("main.page-content")
+    if main is None:
+        raise SourceError(f"{source.name} 详情页缺少正文")
+
+    labels: dict[str, str] = {}
+    for heading in main.select("h6"):
+        label = _text(heading).rstrip(":")
+        wrapper = heading.parent
+        if not isinstance(wrapper, Tag):
+            continue
+        value_node = wrapper.find_next_sibling("div")
+        if value_node is not None:
+            labels[label.casefold()] = _text(value_node)
+
+    title_node = main.select_one("h3")
+    title = _text(title_node) or fallback.title
+    timing = _parse_jhc_time(labels.get("time", ""))
+    if timing.get("event_date") is None:
+        timing = {
+            "display_time": fallback.display_time,
+            "event_date": fallback.event_date,
+            "start_time": fallback.start_time,
+        }
+    return SourceItem(
+        source_id=source.id,
+        source_name=source.name,
+        url=fallback.url,
+        title=title,
+        event_date=timing.get("event_date"),  # type: ignore[arg-type]
+        start_time=timing.get("start_time"),  # type: ignore[arg-type]
+        end_date=timing.get("end_date"),  # type: ignore[arg-type]
+        end_time=timing.get("end_time"),  # type: ignore[arg-type]
+        display_time=str(timing.get("display_time") or fallback.display_time),
+        location=labels.get("location") or fallback.location,
+        speaker=labels.get("speaker") or fallback.speaker,
+        host=labels.get("host") or fallback.host,
+        abstract=labels.get("abstract", ""),
+    )
+
+
+def _parse_jhc_time(value: str) -> dict[str, object]:
+    text = " ".join(value.split())
+    result: dict[str, object] = {"display_time": text}
+    dates = re.findall(r"(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})日?", text)
+    if not dates:
+        return result
+    try:
+        event_date = date(*(int(part) for part in dates[0]))
+        result["event_date"] = event_date
+        if len(dates) > 1:
+            result["end_date"] = date(*(int(part) for part in dates[1]))
+    except ValueError:
+        return result
+
+    clocks = re.findall(r"(?<!\d)([01]?\d|2[0-3])[:：]([0-5]\d)(?!\d)", text)
+    if clocks:
+        result["start_time"] = f"{int(clocks[0][0]):02d}:{clocks[0][1]}"
+        if len(clocks) > 1:
+            result["end_time"] = f"{int(clocks[1][0]):02d}:{clocks[1][1]}"
+    return result
+
+
 def parse_page(
     html: str, source: SourceConfig, excluded: tuple[str, ...]
 ) -> ParsedPage:
@@ -226,6 +342,9 @@ def parse_page(
     elif source.adapter == "soai":
         items = _parse_soai(soup, source, excluded)
         links, count = _soai_page_links(soup, source.url)
+    elif source.adapter == "jhc":
+        items = _parse_jhc(soup, source, excluded)
+        links, count = _jhc_page_links(soup, source.url)
     else:
         raise SourceError(f"未知信源适配器: {source.adapter}")
     return ParsedPage(items=items, page_links=links, page_count=count)
@@ -273,6 +392,11 @@ class SourceFetcher:
                     if item.url not in seen_urls:
                         items.append(item)
                         seen_urls.add(item.url)
+            if source.adapter == "jhc":
+                items = [
+                    parse_jhc_detail(self._get_text(item.url), source, item)
+                    for item in items
+                ]
             return SourceFetchResult(
                 source_id=source.id,
                 source_name=source.name,

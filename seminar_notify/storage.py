@@ -31,8 +31,11 @@ CREATE TABLE IF NOT EXISTS events (
     location TEXT NOT NULL DEFAULT '',
     speaker TEXT NOT NULL DEFAULT '',
     host TEXT NOT NULL DEFAULT '',
+    abstract TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending'
         CHECK(status IN ('pending', 'notified', 'baseline', 'suppressed')),
+    pending_kind TEXT,
+    pending_change_fields TEXT,
     created_at TEXT NOT NULL,
     notified_at TEXT,
     suppressed_at TEXT
@@ -54,6 +57,7 @@ CREATE TABLE IF NOT EXISTS source_items (
     location TEXT NOT NULL DEFAULT '',
     speaker TEXT NOT NULL DEFAULT '',
     host TEXT NOT NULL DEFAULT '',
+    abstract TEXT NOT NULL DEFAULT '',
     event_id INTEGER REFERENCES events(id),
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
@@ -85,6 +89,7 @@ class IngestResult:
     new_items: int
     updated_items: int
     new_event_ids: list[int]
+    updated_event_ids: list[int]
 
 
 @dataclass
@@ -110,6 +115,22 @@ class Storage:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             db.executescript(SCHEMA)
+            self._ensure_column(db, "events", "abstract", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(db, "events", "pending_kind", "TEXT")
+            self._ensure_column(db, "events", "pending_change_fields", "TEXT")
+            self._ensure_column(
+                db, "source_items", "abstract", "TEXT NOT NULL DEFAULT ''"
+            )
+
+    @staticmethod
+    def _ensure_column(
+        db: sqlite3.Connection, table: str, column: str, definition: str
+    ) -> None:
+        columns = {
+            str(row["name"]) for row in db.execute(f"PRAGMA table_info({table})")
+        }
+        if column not in columns:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -155,29 +176,43 @@ class Storage:
     def mark_baseline(self) -> None:
         self.set_meta("baseline_at", utc_now())
 
+    def has_source_baseline(self, source_id: str) -> bool:
+        return self.get_meta(f"source_baseline:{source_id}") is not None
+
+    def mark_source_baseline(self, source_id: str) -> None:
+        self.set_meta(f"source_baseline:{source_id}", utc_now())
+
     def ingest_items(
         self, items: list[SourceItem], baseline: bool = False
     ) -> IngestResult:
         now = utc_now()
         status = "baseline" if baseline else "pending"
+        pending_kind = None if baseline else "new"
         new_items = 0
         updated_items = 0
         new_event_ids: list[int] = []
+        updated_event_ids: list[int] = []
 
         with self.connect() as db:
             for item in items:
                 normalized = normalize_title(item.title)
                 existing = db.execute(
-                    "SELECT id, event_id FROM source_items WHERE source_id = ? AND url = ?",
+                    """
+                    SELECT id, event_id, title, event_date, start_time, end_date,
+                           end_time, location, speaker
+                    FROM source_items WHERE source_id = ? AND url = ?
+                    """,
                     (item.source_id, item.url),
                 ).fetchone()
                 if existing:
+                    change_fields = _material_changes(existing, item)
                     db.execute(
                         """
                         UPDATE source_items SET
                             source_name = ?, title = ?, normalized_title = ?,
                             event_date = ?, start_time = ?, end_date = ?, end_time = ?,
                             display_time = ?, location = ?, speaker = ?, host = ?,
+                            abstract = ?,
                             last_seen_at = ?
                         WHERE id = ?
                         """,
@@ -193,31 +228,48 @@ class Storage:
                             item.location,
                             item.speaker,
                             item.host,
+                            item.abstract,
                             now,
                             existing["id"],
                         ),
                     )
                     if existing["event_id"] is None:
                         event_id = self._find_or_create_event(
-                            db, item, normalized, status, now
+                            db, item, normalized, status, pending_kind, now
                         )
                         db.execute(
                             "UPDATE source_items SET event_id = ? WHERE id = ?",
                             (event_id, existing["id"]),
                         )
+                        _refresh_event(
+                            db, event_id, item, normalized, now, mark_update=False
+                        )
+                    else:
+                        updated_event = _refresh_event(
+                            db,
+                            int(existing["event_id"]),
+                            item,
+                            normalized,
+                            now,
+                            mark_update=bool(change_fields and not baseline),
+                            change_fields=change_fields,
+                        )
+                        if updated_event:
+                            updated_event_ids.append(int(existing["event_id"]))
                     updated_items += 1
                     continue
 
                 event_id, created = self._find_or_create_event(
-                    db, item, normalized, status, now
+                    db, item, normalized, status, pending_kind, now
                 )
                 db.execute(
                     """
                     INSERT INTO source_items(
                         source_id, source_name, url, title, normalized_title,
                         event_date, start_time, end_date, end_time, display_time,
-                        location, speaker, host, event_id, first_seen_at, last_seen_at
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        location, speaker, host, abstract, event_id, first_seen_at,
+                        last_seen_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         item.source_id,
@@ -233,6 +285,7 @@ class Storage:
                         item.location,
                         item.speaker,
                         item.host,
+                        item.abstract,
                         event_id,
                         now,
                         now,
@@ -246,6 +299,7 @@ class Storage:
             new_items=new_items,
             updated_items=updated_items,
             new_event_ids=new_event_ids,
+            updated_event_ids=list(dict.fromkeys(updated_event_ids)),
         )
 
     def _find_or_create_event(
@@ -254,6 +308,7 @@ class Storage:
         item: SourceItem,
         normalized: str,
         status: str,
+        pending_kind: str | None,
         now: str,
     ) -> tuple[int, bool]:
         if item.event_date is not None:
@@ -276,14 +331,19 @@ class Storage:
                     normalized == row["normalized_title"]
                     or ratio >= self.similarity_threshold
                 ):
-                    return int(row["id"]), False
+                    event_id = int(row["id"])
+                    _refresh_event(
+                        db, event_id, item, normalized, now, mark_update=False
+                    )
+                    return event_id, False
 
         cursor = db.execute(
             """
             INSERT INTO events(
                 title, normalized_title, event_date, start_time, end_date,
-                end_time, display_time, location, speaker, host, status, created_at
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                end_time, display_time, location, speaker, host, abstract, status,
+                pending_kind, pending_change_fields, created_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 item.title,
@@ -296,7 +356,10 @@ class Storage:
                 item.location,
                 item.speaker,
                 item.host,
+                item.abstract,
                 status,
+                pending_kind,
+                None,
                 now,
             ),
         )
@@ -307,7 +370,8 @@ class Storage:
             event_rows = db.execute(
                 """
                 SELECT id, title, normalized_title, event_date, start_time,
-                       end_date, end_time, display_time, location, speaker, host, status
+                       end_date, end_time, display_time, location, speaker, host,
+                       abstract, status, pending_kind, pending_change_fields
                 FROM events WHERE status = 'pending' ORDER BY event_date, start_time, id
                 """
             ).fetchall()
@@ -316,7 +380,7 @@ class Storage:
                 source_rows = db.execute(
                     """
                     SELECT source_id, source_name, url, title, display_time,
-                           event_date, start_time, speaker, host, location
+                           event_date, start_time, speaker, host, location, abstract
                     FROM source_items WHERE event_id = ? ORDER BY source_id, id
                     """,
                     (row["id"],),
@@ -331,7 +395,8 @@ class Storage:
             rows = db.execute(
                 """
                 SELECT id, title, normalized_title, event_date, start_time,
-                       end_date, end_time, display_time, location, speaker, host, status
+                       end_date, end_time, display_time, location, speaker, host,
+                       abstract, status, pending_kind, pending_change_fields
                 FROM events ORDER BY id
                 """
             ).fetchall()
@@ -342,7 +407,8 @@ class Storage:
             rows = db.execute(
                 """
                 SELECT id, title, normalized_title, event_date, start_time,
-                       end_date, end_time, display_time, location, speaker, host, status
+                       end_date, end_time, display_time, location, speaker, host,
+                       abstract, status, pending_kind, pending_change_fields
                 FROM events
                 ORDER BY (event_date IS NULL), event_date DESC,
                          (start_time IS NULL), start_time DESC, id DESC
@@ -357,7 +423,8 @@ class Storage:
             rows = db.execute(
                 """
                 SELECT id, title, normalized_title, event_date, start_time,
-                       end_date, end_time, display_time, location, speaker, host, status
+                       end_date, end_time, display_time, location, speaker, host,
+                       abstract, status, pending_kind, pending_change_fields
                 FROM events
                 ORDER BY (event_date IS NULL), event_date, start_time, id
                 """
@@ -369,7 +436,7 @@ class Storage:
         source_rows = db.execute(
             """
             SELECT source_id, source_name, url, title, display_time,
-                   event_date, start_time, speaker, host, location
+                   event_date, start_time, speaker, host, location, abstract
             FROM source_items WHERE event_id = ? ORDER BY source_id, id
             """,
             (row["id"],),
@@ -385,7 +452,8 @@ class Storage:
         placeholders = ",".join("?" for _ in event_ids)
         with self.connect() as db:
             db.execute(
-                f"UPDATE events SET status = 'notified', notified_at = ? "
+                f"UPDATE events SET status = 'notified', notified_at = ?, "
+                f"pending_kind = NULL, pending_change_fields = NULL "
                 f"WHERE id IN ({placeholders}) AND status = 'pending'",
                 (now, *event_ids),
             )
@@ -397,7 +465,8 @@ class Storage:
         placeholders = ",".join("?" for _ in event_ids)
         with self.connect() as db:
             db.execute(
-                f"UPDATE events SET status = 'suppressed', suppressed_at = ? "
+                f"UPDATE events SET status = 'suppressed', suppressed_at = ?, "
+                f"pending_kind = NULL, pending_change_fields = NULL "
                 f"WHERE id IN ({placeholders}) AND status = 'pending'",
                 (now, *event_ids),
             )
@@ -502,7 +571,10 @@ def _event_from_row(row: sqlite3.Row) -> EventRecord:
         location=str(row["location"] or ""),
         speaker=str(row["speaker"] or ""),
         host=str(row["host"] or ""),
+        abstract=str(row["abstract"] or ""),
         status=str(row["status"]),
+        pending_kind=row["pending_kind"],
+        pending_change_fields=json.loads(row["pending_change_fields"] or "[]"),
     )
 
 
@@ -523,3 +595,85 @@ def _iso_date(value) -> str | None:
 
 def _parse_iso_date(value: str | None):
     return date.fromisoformat(value) if value else None
+
+
+def _clean(value: object) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _material_changes(existing: sqlite3.Row, item: SourceItem) -> list[str]:
+    changes: list[str] = []
+    old_time = (
+        existing["event_date"],
+        existing["start_time"],
+        existing["end_date"],
+        existing["end_time"],
+    )
+    new_time = (
+        _iso_date(item.event_date),
+        item.start_time,
+        _iso_date(item.end_date),
+        item.end_time,
+    )
+    if old_time != new_time:
+        changes.append("time")
+    if _clean(existing["location"]) != _clean(item.location):
+        changes.append("location")
+    if _clean(existing["speaker"]) != _clean(item.speaker):
+        changes.append("speaker")
+    return changes
+
+
+def _refresh_event(
+    db: sqlite3.Connection,
+    event_id: int,
+    item: SourceItem,
+    normalized: str,
+    now: str,
+    mark_update: bool,
+    change_fields: list[str] | None = None,
+) -> bool:
+    del now
+    current = db.execute(
+        "SELECT status, pending_kind, pending_change_fields FROM events WHERE id = ?",
+        (event_id,),
+    ).fetchone()
+    if current is None:
+        return False
+    pending_kind = current["pending_kind"]
+    pending_fields = json.loads(current["pending_change_fields"] or "[]")
+    becomes_pending = mark_update and bool(change_fields)
+    if becomes_pending:
+        if current["status"] != "pending" or pending_kind is None:
+            pending_kind = "updated"
+        pending_fields = list(dict.fromkeys([*pending_fields, *(change_fields or [])]))
+
+    db.execute(
+        """
+        UPDATE events SET
+            title = ?, normalized_title = ?, event_date = ?, start_time = ?,
+            end_date = ?, end_time = ?, display_time = ?, location = ?,
+            speaker = ?, host = ?, abstract = ?,
+            status = CASE WHEN ? THEN 'pending' ELSE status END,
+            pending_kind = ?, pending_change_fields = ?
+        WHERE id = ?
+        """,
+        (
+            item.title,
+            normalized,
+            _iso_date(item.event_date),
+            item.start_time,
+            _iso_date(item.end_date),
+            item.end_time,
+            item.display_time,
+            item.location,
+            item.speaker,
+            item.host,
+            item.abstract,
+            becomes_pending,
+            pending_kind,
+            json.dumps(pending_fields, ensure_ascii=False) if pending_fields else None,
+            event_id,
+        ),
+    )
+    return becomes_pending

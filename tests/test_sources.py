@@ -3,7 +3,13 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date
 
-from seminar_notify.sources import SourceFetcher, parse_page, parse_time_text
+from seminar_notify.config import load_config
+from seminar_notify.sources import (
+    SourceFetcher,
+    parse_jhc_detail,
+    parse_page,
+    parse_time_text,
+)
 
 from conftest import FIXTURES, FixtureClient
 
@@ -139,3 +145,64 @@ def test_page_limit_is_a_safety_cap(app_config):
     assert result.page_count == 4
     assert result.fetched_pages == 2
     assert len(client.calls) == 2
+
+
+def test_jhc_list_and_detail_fields():
+    config = load_config("config.json")
+    jhc = next(source for source in config.sources if source.id == "jhc")
+    first = _page("jhc_seminar.html", jhc)
+    second = _page("jhc_seminar_p2.html", jhc)
+
+    assert first.page_count == 26
+    assert [item.title for item in first.items] == [
+        "Low-Degree Method and Low-Degree Conjecture",
+        "Running an Autonomous Proof-Search Agent",
+    ]
+    assert first.items[0].event_date == date(2026, 9, 21)
+    assert first.items[0].location == "软件大楼专家楼1319会议室"
+    assert first.items[0].speaker == "Songtao Mao, Johns Hopkins University"
+    assert second.items[0].event_date == date(2026, 6, 5)
+
+    detail = parse_jhc_detail(
+        (FIXTURES / "jhc_detail_276.html").read_text(encoding="utf-8"),
+        jhc,
+        first.items[0],
+    )
+    assert detail.start_time == "16:00"
+    assert detail.end_time == "17:00"
+    assert detail.host == "杨宽"
+    assert "low-degree method" in detail.abstract
+
+
+def test_jhc_fetcher_loads_list_pages_and_detail_pages():
+    config = load_config("config.json")
+    jhc = next(source for source in config.sources if source.id == "jhc")
+    mapping = {
+        jhc.url: (FIXTURES / "jhc_seminar.html").read_text(encoding="utf-8"),
+        "https://jhc.sjtu.edu.cn/seminar/2.html": (
+            FIXTURES / "jhc_seminar_p2.html"
+        ).read_text(encoding="utf-8"),
+        "https://jhc.sjtu.edu.cn/seminar/2026/0910/276.html": (
+            FIXTURES / "jhc_detail_276.html"
+        ).read_text(encoding="utf-8"),
+        "https://jhc.sjtu.edu.cn/seminar/2026/0801/275.html": (
+            FIXTURES / "jhc_detail_275.html"
+        ).read_text(encoding="utf-8"),
+        "https://jhc.sjtu.edu.cn/seminar/2026/0601/274.html": (
+            FIXTURES / "jhc_detail_274.html"
+        ).read_text(encoding="utf-8"),
+    }
+    client = FixtureClient(mapping)
+    sleeps: list[float] = []
+    limited_config = replace(config, sources=(jhc,))
+    result = SourceFetcher(
+        limited_config, client=client, sleep=sleeps.append
+    ).fetch(jhc)
+
+    assert result.ok
+    assert result.page_count == 26
+    assert result.fetched_pages == 2
+    assert len(result.items) == 3
+    assert all(item.start_time for item in result.items)
+    assert len(client.calls) == 5
+    assert sleeps == [1.5, 1.5, 1.5, 1.5]

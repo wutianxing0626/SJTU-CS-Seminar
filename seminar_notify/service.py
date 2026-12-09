@@ -83,7 +83,7 @@ class SeminarService:
         if kind == "summary":
             text = (
                 mention_all()
-                + "\n【新增讲座摘要】测试消息\n本轮 1 场\n\n"
+                + "\n【新增讲座】测试消息\n本轮 1 场\n\n"
                 + "测试讲座标题\n时间：2026-11-01 14:00\n"
                 + "地点：测试地点\n详情：https://example.com/seminar"
             )
@@ -207,6 +207,7 @@ class SeminarService:
 
         for result in results:
             self.storage.ingest_items(result.items, baseline=True)
+            self.storage.mark_source_baseline(result.source_id)
         self.storage.mark_baseline()
         self._update_source_health(results)
         report.baseline_created = True
@@ -220,7 +221,19 @@ class SeminarService:
 
         for result in results:
             if result.ok:
-                ingested = self.storage.ingest_items(result.items, baseline=False)
+                already_seen = (
+                    self.storage.source_state(result.source_id).last_success_at
+                    is not None
+                )
+                first_scan = (
+                    not self.storage.has_source_baseline(result.source_id)
+                    and not already_seen
+                )
+                ingested = self.storage.ingest_items(
+                    result.items, baseline=first_scan
+                )
+                if not self.storage.has_source_baseline(result.source_id):
+                    self.storage.mark_source_baseline(result.source_id)
                 if ingested.new_event_ids:
                     logger.info(
                         "来源 %s 发现 %s 个新事件",
@@ -231,16 +244,28 @@ class SeminarService:
                 report.errors.append(f"{result.source_name}: {result.error}")
 
         pending = self.storage.pending_events()
-        report.new_events = len(pending)
+        new_pending = [event for event in pending if event.pending_kind != "updated"]
+        updated_pending = [event for event in pending if event.pending_kind == "updated"]
+        report.new_events = len(new_pending)
+        report.updated_events = len(updated_pending)
         current = self.now()
         expired = [event for event in pending if self._is_expired(event, current)]
         deliverable = [event for event in pending if event not in expired]
+        deliverable_new = [
+            event for event in deliverable if event.pending_kind != "updated"
+        ]
+        deliverable_updated = [
+            event for event in deliverable if event.pending_kind == "updated"
+        ]
         self.storage.suppress_events([event.id for event in expired])
         report.suppressed_events = len(expired)
 
         sent_event_ids: set[int] = set()
         failed_event_ids: set[int] = set()
-        for chunk in self.build_event_messages(deliverable):
+        messages = self.build_event_messages(
+            deliverable_new
+        ) + self.build_update_messages(deliverable_updated)
+        for chunk in messages:
             if self._send_and_record("event-summary", chunk.text, chunk.event_ids):
                 sent_event_ids.update(chunk.event_ids)
                 report.messages_sent += 1
@@ -248,6 +273,15 @@ class SeminarService:
                 failed_event_ids.update(chunk.event_ids)
                 report.errors.append("新增讲座飞书通知发送失败，事件保留为待通知")
         self.storage.mark_events_notified(list(sent_event_ids - failed_event_ids))
+
+        all_sources_ok = all(result.ok for result in results)
+        if mode == "run-once" and all_sources_ok and not deliverable:
+            if self._send_and_record(
+                "no-new-events", self.build_no_new_message(current), []
+            ):
+                report.messages_sent += 1
+            else:
+                report.errors.append("无新增讲座状态通知发送失败")
 
         self._update_source_health(results)
         report.alerts_sent = self._maybe_send_health_message(results, report)
@@ -371,10 +405,30 @@ class SeminarService:
             return []
         blocks = [self._format_event(event) for event in events]
         return self._build_messages(
-            "新增讲座摘要",
+            "新增讲座",
             blocks,
             [event.id for event in events],
             lead=mention_all(),
+        )
+
+    def build_update_messages(self, events: list[EventRecord]) -> list[MessageChunk]:
+        if not events:
+            return []
+        blocks = [self._format_update_event(event) for event in events]
+        return self._build_messages(
+            "讲座更新",
+            blocks,
+            [event.id for event in events],
+            lead=mention_all(),
+        )
+
+    def build_no_new_message(self, current: datetime) -> str:
+        source_names = "、".join(source.name for source in self.config.sources)
+        return (
+            "【讲座扫描完成】\n"
+            "本轮没有需要通知的新讲座。\n"
+            f"扫描时间：{current.strftime('%Y-%m-%d %H:%M')}\n"
+            f"数据来源：{source_names}"
         )
 
     def _build_query_messages(
@@ -502,6 +556,19 @@ class SeminarService:
             lines.append(f"主持人：{host}")
         lines.extend(f"详情：{link}" for link in links)
         return "\n".join(lines)
+
+    @classmethod
+    def _format_update_event(cls, event: EventRecord) -> str:
+        block = cls._format_event(event)
+        labels = {"time": "时间", "location": "地点", "speaker": "主讲人"}
+        changed = "、".join(
+            labels[field]
+            for field in event.pending_change_fields
+            if field in labels
+        )
+        if changed:
+            return f"变更：{changed}\n{block}"
+        return block
 
     @staticmethod
     def _format_query_event(event: EventRecord) -> str:

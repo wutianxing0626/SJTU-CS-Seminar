@@ -22,3 +22,12 @@ def test_personal_alert_mention_configuration_is_loaded(monkeypatch):
     config = load_config(Path("config.json"))
 
     assert config.alert_mention_open_id == "ou_test"
+
+
+def test_jhc_seminar_source_is_configured():
+    config = load_config(Path("config.json"))
+    jhc = next(source for source in config.sources if source.id == "jhc")
+
+    assert jhc.adapter == "jhc"
+    assert jhc.url == "https://jhc.sjtu.edu.cn/seminar/"
+    assert jhc.page_limit == 2

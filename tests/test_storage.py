@@ -68,3 +68,53 @@ def test_same_title_different_date_or_start_is_distinct(tmp_path):
     )
     storage.ingest_items([a, b, c])
     assert len(storage.all_events()) == 3
+
+
+def test_existing_item_change_becomes_pending_update_once(tmp_path):
+    storage = Storage(tmp_path / "events.db")
+    storage.initialize()
+    original = make_item(
+        "jhc",
+        "John 中心",
+        "A changing seminar",
+        url_id="2026/0910/276.html",
+        location="1319",
+        speaker="Speaker A",
+        abstract="Original abstract",
+    )
+    storage.ingest_items([original], baseline=True)
+
+    changed = make_item(
+        "jhc",
+        "John 中心",
+        "A changing seminar",
+        start_time="16:00",
+        url_id="2026/0910/276.html",
+        location="Room 200",
+        speaker="Speaker B",
+        abstract="Updated abstract",
+    )
+    result = storage.ingest_items([changed])
+
+    event = storage.pending_events()[0]
+    assert result.new_event_ids == []
+    assert result.updated_event_ids == [event.id]
+    assert event.pending_kind == "updated"
+    assert event.pending_change_fields == ["time", "location", "speaker"]
+    assert event.abstract == "Updated abstract"
+
+    storage.mark_events_notified([event.id])
+    repeated = storage.ingest_items([changed])
+    assert repeated.updated_event_ids == []
+    assert storage.pending_events() == []
+
+
+def test_initialize_migrates_existing_database_columns(tmp_path):
+    path = tmp_path / "events.db"
+    storage = Storage(path)
+    storage.initialize()
+    with storage.connect() as db:
+        columns = {
+            row["name"] for row in db.execute("PRAGMA table_info(events)")
+        }
+    assert {"abstract", "pending_kind", "pending_change_fields"} <= columns

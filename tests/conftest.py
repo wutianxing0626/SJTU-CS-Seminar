@@ -75,8 +75,12 @@ class FakeNotifier:
 @pytest.fixture
 def app_config(tmp_path):
     config = load_config(Path("config.json"))
+    legacy_sources = tuple(
+        source for source in config.sources if source.id in {"cs", "soai"}
+    )
     return replace(
         config,
+        sources=legacy_sources,
         database_path=tmp_path / "seminars.db",
         log_path=tmp_path / "seminar-notify.log",
         webhook_url="https://example.invalid/hook",
@@ -94,19 +98,20 @@ def make_item(
     location: str = "人工智能学院",
     speaker: str = "测试讲者",
     host: str = "测试主持人",
+    abstract: str = "",
 ) -> SourceItem:
     display = event_date.isoformat() if event_date else ""
     if start_time:
         display = f"{display} {start_time}"
-    domain = (
-        "cs.sjtu.edu.cn/xshd"
-        if source_id == "cs"
-        else "soai.sjtu.edu.cn/cn/academicdetails/xshd"
-    )
+    domains = {
+        "cs": "cs.sjtu.edu.cn/xshd",
+        "soai": "soai.sjtu.edu.cn/cn/academicdetails/xshd",
+        "jhc": "jhc.sjtu.edu.cn/seminar",
+    }
     return SourceItem(
         source_id=source_id,
         source_name=source_name,
-        url=f"https://{domain}/{url_id}",
+        url=f"https://{domains[source_id]}/{url_id}",
         title=title,
         event_date=event_date,
         start_time=start_time,
@@ -114,6 +119,7 @@ def make_item(
         location=location,
         speaker=speaker,
         host=host if source_id == "soai" else "",
+        abstract=abstract,
     )
 
 

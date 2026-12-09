@@ -19,6 +19,7 @@ class SourceItem:
     location: str = ""
     speaker: str = ""
     host: str = ""
+    abstract: str = ""
 
     def sort_key(self) -> tuple[datetime, str]:
         if self.event_date is None:
@@ -59,7 +60,10 @@ class EventRecord:
     location: str
     speaker: str
     host: str
+    abstract: str
     status: str
+    pending_kind: str | None = None
+    pending_change_fields: list[str] = field(default_factory=list)
     sources: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -68,6 +72,7 @@ class RunReport:
     mode: str
     baseline_created: bool = False
     new_events: int = 0
+    updated_events: int = 0
     suppressed_events: int = 0
     messages_sent: int = 0
     alerts_sent: bool = False
@@ -79,6 +84,7 @@ class RunReport:
             "mode": self.mode,
             "baseline_created": self.baseline_created,
             "new_events": self.new_events,
+            "updated_events": self.updated_events,
             "suppressed_events": self.suppressed_events,
             "messages_sent": self.messages_sent,
             "alerts_sent": self.alerts_sent,
